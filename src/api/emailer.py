@@ -1,3 +1,4 @@
+import os
 import re
 import smtplib
 import time
@@ -7,6 +8,7 @@ import requests
 from io import BytesIO
 from PIL import Image
 from collections import OrderedDict
+from email import policy
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
@@ -18,6 +20,10 @@ import markdown
 from pygments.formatters import HtmlFormatter
 
 from src.runtime import config
+
+# Larger backlogs use the complete Markdown text without rendering each formula.
+_MAX_RICH_LECTURES = 5
+_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 
 _MD_EXTENSIONS= ["tables", "fenced_code", "nl2br", "sane_lists", "codehilite"]
 
@@ -283,27 +289,43 @@ class Emailer:
         self.receiver = config.RECEIVER_EMAIL
 
     def send(self, items: list[dict]) -> bool:
-        """Send a single email containing all lecture summaries.
-
-        LaTeX formulas are rendered as PNG images and embedded directly into
-        the email via CID attachments, so they display on all clients
-        (including mobile) without loading external images.
-
-        Args:
-            items: List of dicts, each with keys:
-                   course_title, sub_title, date, summary
-                   Optional key:
-                   is_update — bool, True for re-summarized lectures (v2
-                               PPT-aware format replacing an older v1 summary).
-                               Adds an "（含 PPT 识别·更新）" subject suffix and
-                               an inline 更新 badge per affected lecture.
-
-        Returns:
-            True if email was sent successfully, False otherwise.
-        """
+        """Deliver one digest, falling back to a smaller format only for size."""
         if not items:
             return True
 
+        for subject, kind, msg in self._candidate_messages(items):
+            msg["Subject"] = subject
+            msg["From"] = formataddr(("iCourse Subscriber", self.sender))
+            msg["To"] = self.receiver
+            payload = msg.as_bytes(policy=policy.SMTP)
+            if len(payload) > _MAX_MESSAGE_BYTES:
+                print(f"[Emailer] {kind} is {len(payload):,} bytes; trying a smaller format.")
+                continue
+
+            for attempt in range(1, 4):
+                try:
+                    with smtplib.SMTP_SSL(self.host, self.port) as server:
+                        server.login(self.sender, self.password)
+                        server.sendmail(self.sender, self.receiver, payload)
+                except Exception as exc:
+                    print(f"[Emailer] {kind} attempt {attempt}/3 failed: {exc}")
+                    if isinstance(exc, smtplib.SMTPResponseException):
+                        if (exc.smtp_code == 552
+                                and b"message too large" in exc.smtp_error.lower()):
+                            break
+                        if 500 <= exc.smtp_code < 600:
+                            return False
+                    if attempt == 3:
+                        return False
+                    time.sleep(2 ** (attempt - 1))
+                else:
+                    print(f"[Emailer] Sent: {subject} ({kind}, {len(payload):,} bytes)")
+                    return True
+
+        print("[Emailer] No available message format fit the size limit.")
+        return False
+
+    def _candidate_messages(self, items: list[dict]):
         any_update = any(item.get("is_update") for item in items)
 
         # Group by course (preserve insertion order)
@@ -331,6 +353,19 @@ class Emailer:
                 plain_sections.append(lec["summary"])
         plain = "\n".join(plain_sections)
 
+        if len(items) <= _MAX_RICH_LECTURES:
+            yield subject, "HTML", self._rich_message(courses, plain)
+        yield subject, "Markdown", MIMEText(plain, "plain", "utf-8")
+
+        owner, _, repo_name = os.environ.get("GITHUB_REPOSITORY", "").partition("/")
+        if owner and repo_name:
+            viewer = f"https://{owner.lower()}.github.io/{repo_name}/"
+            notice = (f"本次共有 {len(items)} 节课的笔记。请在课程页面查看全文，"
+                      f"也可以在「导出」中选择「复制 Markdown」。\n\n{viewer}\n")
+            yield f"[FiCS] {len(items)} 节课程笔记", "Pages", MIMEText(notice, "plain", "utf-8")
+
+    @staticmethod
+    def _rich_message(courses: OrderedDict, plain: str) -> MIMEMultipart:
         # HTML (Markdown → styled HTML with CID-embedded LaTeX images)
         cid_images: dict[str, bytes] = {}
 
@@ -387,9 +422,6 @@ class Emailer:
 
         # Build MIME: related > alternative > (plain, html) + image attachments
         msg = MIMEMultipart("related")
-        msg["Subject"] = subject
-        msg["From"] = formataddr(("iCourse Subscriber", self.sender))
-        msg["To"] = self.receiver
 
         msg_alt = MIMEMultipart("alternative")
         msg_alt.attach(MIMEText(plain, "plain", "utf-8"))
@@ -407,18 +439,4 @@ class Emailer:
         if cid_images:
             print(f"[Emailer] Embedded {len(cid_images)} LaTeX images as CID")
 
-        # Retry with exponential backoff
-        for attempt in range(3):
-            try:
-                with smtplib.SMTP_SSL(self.host, self.port) as server:
-                    server.login(self.sender, self.password)
-                    server.sendmail(self.sender, self.receiver, msg.as_string())
-                print(f"[Emailer] Sent: {subject}")
-                return True
-            except Exception as e:
-                print(f"[Emailer] Attempt {attempt + 1}/3 failed: {e}")
-                if attempt < 2:
-                    time.sleep(2 ** attempt)
-
-        print("[Emailer] All send attempts failed.")
-        return False
+        return msg
